@@ -346,3 +346,91 @@ The selected horizons and price normalization are
 implementation choices made for consistency across assets.
 
 
+## Volatility Ratio
+
+`volatility_ratio.parquet` contains short-to-long-window
+volatility ratios calculated using historical L2 norms.
+
+### Data Structure
+
+- 17 tickers
+- 60,450 timestamps
+- 102 columns (6 window combinations × 17 tickers)
+- Same datetime index as the other Parquet files
+
+Columns use a two-level MultiIndex:
+
+- Level 0: ratio
+- Level 1: ticker
+
+### Methodology
+
+The volatility ratio is calculated as:
+
+$$VR_{t,S,L} =
+\frac{RV_{t,S}/\sqrt{S}}{RV_{t,L}/\sqrt{L}}$$
+
+where S is the short window and L is the long window.
+
+Realized volatility is divided by the square root of
+the window length to make different horizons comparable.
+
+| Ratio | Short Window | Long Window |
+|---|---:|---:|
+| 1_5 | 1 | 5 |
+| 1_15 | 1 | 15 |
+| 1_30 | 1 | 30 |
+| 5_15 | 5 | 15 |
+| 5_30 | 5 | 30 |
+| 15_30 | 15 | 30 |
+
+- Calculated using `l2.parquet`.
+- Only historical information is used.
+- Missing observations are preserved as NaN.
+- Zero denominators result in NaN.
+- Windows never cross trading sessions.
+- No forward filling or imputation is performed.
+
+### Loading Data
+
+```python
+volatility_ratio = pd.read_parquet("volatility_ratio.parquet")
+```
+
+### Accessing Data
+
+All tickers for a specific ratio:
+
+```python
+volatility_ratio["5_30"]
+```
+
+Specific ratio and ticker:
+
+```python
+volatility_ratio["5_30"]["TSLA"]
+```
+
+All ratios for a specific ticker:
+
+```python
+volatility_ratio.xs("ABR", axis=1, level="ticker")
+```
+
+Count valid observations:
+
+```python
+volatility_ratio.count().unstack(level="ratio")
+```
+
+### Interpretation
+
+- Ratio > 1: Higher recent volatility per minute.
+- Ratio = 1: Equal volatility per minute.
+- Ratio < 1: Lower recent volatility per minute.
+
+These features measure changes in volatility intensity
+across different historical window lengths.
+
+Window combinations and normalization are implementation
+choices made for consistency across assets.
