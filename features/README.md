@@ -204,3 +204,115 @@ Unlike multi-minute log returns, realized volatility requires
 all intermediate one-minute returns to exist. Consequently,
 assets with sparse trading activity may have substantially
 fewer valid observations at longer horizons.
+
+
+# Intraday Rolling High-Low Range
+
+## Data Structure
+
+`hl_range.parquet` contains historical rolling high-low ranges
+normalized by the current trade opening price.
+
+- 17 tickers
+- 60,450 timestamps
+- 68 columns (4 horizons × 17 tickers)
+- Horizons: 1, 5, 15, and 30 minutes
+- Regular trading hours (09:30–15:59 ET)
+- Same datetime index as the original market data
+
+Columns use a two-level MultiIndex:
+- Level 0: horizon (1, 5, 15, 30)
+- Level 1: ticker
+
+## Methodology
+
+The relative rolling high-low range is calculated as:
+
+$$Range_{t,H} =
+\frac{\max_{1 \leq j \leq H}(High_{t-j}) -
+\min_{1 \leq j \leq H}(Low_{t-j})}{Open_t}$$
+
+where H is the rolling window length.
+
+- High and low prices are obtained from `trade.parquet`.
+- Only completed bars preceding the current minute are used.
+- Current-minute highs and lows are excluded to prevent look-ahead bias.
+- Ranges are normalized by the current opening price for cross-asset comparability.
+- Rolling windows never cross trading sessions.
+- All H high and low observations must be available.
+- Missing observations or missing current opening prices result in NaN.
+- No forward filling or imputation is performed.
+- Windows are overlapping.
+
+## Loading Data
+
+```python
+import pandas as pd
+import numpy as np
+
+hl_range = pd.read_parquet("hl_range.parquet")
+```
+
+## Accessing Data
+
+### All tickers for a specific horizon
+
+```python
+hl_range[15]
+```
+
+### Specific horizon and ticker
+
+```python
+hl_range[30]["TSLA"]
+```
+
+### All horizons for a specific ticker
+
+```python
+hl_range.xs("ABR", axis=1, level="ticker")
+```
+
+### Specific date range
+
+```python
+hl_range.loc["2021-06-01":"2021-06-30"]
+```
+
+### Count valid observations by ticker and horizon
+
+```python
+hl_range.count().unstack(level="horizon")
+```
+
+### Non-overlapping windows
+
+```python
+h = 30
+offset = 0
+
+minutes = (
+    hl_range.index.hour * 60
+    + hl_range.index.minute
+    - 570
+)
+
+sample = hl_range[h][minutes % h == offset]
+```
+
+## Interpretation
+
+A value of 0.025 indicates that the difference between the
+highest and lowest trade prices over the preceding window
+is equivalent to 2.5% of the current opening price.
+
+Unlike realized volatility, the rolling high-low range
+measures price dispersion using the extreme prices within
+a window rather than individual log returns.
+
+## Notes
+
+This dataset contains backward-looking predictors only.
+
+The selected horizons and price normalization are implementation
+choices made for consistency and comparability across assets.
