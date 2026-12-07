@@ -206,113 +206,102 @@ assets with sparse trading activity may have substantially
 fewer valid observations at longer horizons.
 
 
-# Intraday Rolling High-Low Range
+# Intraday High-Low Features
 
 ## Data Structure
 
-`hl_range.parquet` contains historical rolling high-low ranges
-normalized by the current trade opening price.
+`high_low_features.parquet` contains three price-based
+features calculated using historical trade highs and lows.
 
 - 17 tickers
 - 60,450 timestamps
-- 68 columns (4 horizons × 17 tickers)
+- 204 columns (3 features × 4 horizons × 17 tickers)
 - Horizons: 1, 5, 15, and 30 minutes
 - Regular trading hours (09:30–15:59 ET)
 - Same datetime index as the original market data
 
-Columns use a two-level MultiIndex:
-- Level 0: horizon (1, 5, 15, 30)
-- Level 1: ticker
+Columns use a three-level MultiIndex:
+
+- Level 0: feature
+- Level 1: horizon
+- Level 2: ticker
+
+## Features
+
+Let U be the rolling maximum high, L be the rolling
+minimum low, and P be the current trade opening price.
+
+| Feature | Calculation |
+|---|---|
+| relative_range | (U - L) / P |
+| distance_from_high | (U - P) / P |
+| distance_from_low | (P - L) / P |
 
 ## Methodology
 
-The relative rolling high-low range is calculated as:
-
-$$Range_{t,H} =
-\frac{\max_{1 \leq j \leq H}(High_{t-j}) -
-\min_{1 \leq j \leq H}(Low_{t-j})}{Open_t}$$
-
-where H is the rolling window length.
-
-- High and low prices are obtained from `trade.parquet`.
 - Only completed bars preceding the current minute are used.
-- Current-minute highs and lows are excluded to prevent look-ahead bias.
-- Ranges are normalized by the current opening price for cross-asset comparability.
+- All features are normalized by the current opening price.
 - Rolling windows never cross trading sessions.
-- All H high and low observations must be available.
-- Missing observations or missing current opening prices result in NaN.
+- Complete rolling windows are required for each extremum.
+- Missing observations are preserved as NaN.
 - No forward filling or imputation is performed.
 - Windows are overlapping.
+- Negative distances indicate price breakouts beyond
+  historical highs or lows.
 
 ## Loading Data
 
 ```python
 import pandas as pd
-import numpy as np
 
-hl_range = pd.read_parquet("hl_range.parquet")
+hl = pd.read_parquet("high_low_features.parquet")
 ```
 
 ## Accessing Data
 
-### All tickers for a specific horizon
+### All horizons and tickers for a feature
 
 ```python
-hl_range[15]
+hl["relative_range"]
 ```
 
-### Specific horizon and ticker
+### Specific feature and horizon
 
 ```python
-hl_range[30]["TSLA"]
+hl["distance_from_high"][15]
 ```
 
-### All horizons for a specific ticker
+### Specific feature, horizon, and ticker
 
 ```python
-hl_range.xs("ABR", axis=1, level="ticker")
+hl["distance_from_low"][30]["TSLA"]
 ```
 
-### Specific date range
+### All features and horizons for a ticker
 
 ```python
-hl_range.loc["2021-06-01":"2021-06-30"]
+hl.xs("ABR", axis=1, level="ticker")
 ```
 
-### Count valid observations by ticker and horizon
+### All features and tickers for a horizon
 
 ```python
-hl_range.count().unstack(level="horizon")
+hl.xs(15, axis=1, level="horizon")
 ```
 
-### Non-overlapping windows
+### Count available observations
 
 ```python
-h = 30
-offset = 0
-
-minutes = (
-    hl_range.index.hour * 60
-    + hl_range.index.minute
-    - 570
-)
-
-sample = hl_range[h][minutes % h == offset]
+hl.count().unstack(level="ticker")
 ```
-
-## Interpretation
-
-A value of 0.025 indicates that the difference between the
-highest and lowest trade prices over the preceding window
-is equivalent to 2.5% of the current opening price.
-
-Unlike realized volatility, the rolling high-low range
-measures price dispersion using the extreme prices within
-a window rather than individual log returns.
 
 ## Notes
 
-This dataset contains backward-looking predictors only.
+These are backward-looking predictors.
 
-The selected horizons and price normalization are implementation
-choices made for consistency and comparability across assets.
+The relative range equals the sum of the distances
+from the rolling high and rolling low when all three
+features are available.
+
+These features are therefore linearly dependent.
+
