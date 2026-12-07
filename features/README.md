@@ -210,37 +210,45 @@ fewer valid observations at longer horizons.
 
 ## Data Structure
 
-`high_low_features.parquet` contains three price-based
-features calculated using historical trade highs and lows.
+High-low features are organized into three Parquet files:
+
+- `rolling_range.parquet`
+- `distance_from_high.parquet`
+- `distance_from_low.parquet`
+
+Each file contains:
 
 - 17 tickers
 - 60,450 timestamps
-- 204 columns (3 features × 4 horizons × 17 tickers)
+- 68 columns (4 horizons × 17 tickers)
 - Horizons: 1, 5, 15, and 30 minutes
 - Regular trading hours (09:30–15:59 ET)
-- Same datetime index as the original market data
+- Identical datetime indexes across all files
 
-Columns use a three-level MultiIndex:
+Columns use a two-level MultiIndex:
 
-- Level 0: feature
-- Level 1: horizon
-- Level 2: ticker
+- Level 0: horizon (1, 5, 15, 30)
+- Level 1: ticker
 
-## Features
+## Feature Definitions
 
 Let U be the rolling maximum high, L be the rolling
 minimum low, and P be the current trade opening price.
 
 | Feature | Calculation |
 |---|---|
-| relative_range | (U - L) / P |
+| rolling_range | (U - L) / P |
 | distance_from_high | (U - P) / P |
 | distance_from_low | (P - L) / P |
 
+All three features are normalized by the current opening
+price to allow comparison across assets.
+
 ## Methodology
 
+- High and low prices are obtained from `trade.parquet`.
 - Only completed bars preceding the current minute are used.
-- All features are normalized by the current opening price.
+- Current-minute highs and lows are excluded to prevent look-ahead bias.
 - Rolling windows never cross trading sessions.
 - Complete rolling windows are required for each extremum.
 - Missing observations are preserved as NaN.
@@ -248,60 +256,93 @@ minimum low, and P be the current trade opening price.
 - Windows are overlapping.
 - Negative distances indicate price breakouts beyond
   historical highs or lows.
+- Files use lossless Zstandard compression.
 
 ## Loading Data
 
 ```python
 import pandas as pd
+import numpy as np
 
-hl = pd.read_parquet("high_low_features.parquet")
+rolling_range = pd.read_parquet("rolling_range.parquet")
+distance_from_high = pd.read_parquet("distance_from_high.parquet")
+distance_from_low = pd.read_parquet("distance_from_low.parquet")
 ```
 
 ## Accessing Data
 
-### All horizons and tickers for a feature
+### All tickers for a specific horizon
 
 ```python
-hl["relative_range"]
+rolling_range[15]
 ```
 
-### Specific feature and horizon
+### Specific horizon and ticker
 
 ```python
-hl["distance_from_high"][15]
+rolling_range[30]["TSLA"]
+distance_from_high[15]["ABR"]
+distance_from_low[5]["NVDA"]
 ```
 
-### Specific feature, horizon, and ticker
+### All horizons for a specific ticker
 
 ```python
-hl["distance_from_low"][30]["TSLA"]
+rolling_range.xs("ABR", axis=1, level="ticker")
 ```
 
-### All features and horizons for a ticker
+### Specific date range
 
 ```python
-hl.xs("ABR", axis=1, level="ticker")
+rolling_range.loc["2021-06-01":"2021-06-30"]
 ```
 
-### All features and tickers for a horizon
+### Count valid observations by ticker and horizon
 
 ```python
-hl.xs(15, axis=1, level="horizon")
+rolling_range.count().unstack(level="horizon")
 ```
 
-### Count available observations
+### Non-overlapping windows
 
 ```python
-hl.count().unstack(level="ticker")
+h = 30
+offset = 0
+
+minutes = (
+    rolling_range.index.hour * 60
+    + rolling_range.index.minute
+    - 570
+)
+
+sample = rolling_range[h][minutes % h == offset]
 ```
 
-## Notes
+## Interpretation
 
-These are backward-looking predictors.
+A rolling range of 0.025 indicates that the difference
+between the highest and lowest trade prices over the
+preceding window is 2.5% of the current opening price.
 
-The relative range equals the sum of the distances
-from the rolling high and rolling low when all three
-features are available.
+A negative distance_from_high indicates that the current
+opening price exceeds the recent rolling high.
 
-These features are therefore linearly dependent.
+A negative distance_from_low indicates that the current
+opening price falls below the recent rolling low.
+
+## Modeling Notes
+
+These datasets contain backward-looking predictors only.
+
+The following relationship holds when all three features
+are available:
+
+rolling_range = distance_from_high + distance_from_low
+
+The three features are therefore perfectly linearly dependent.
+Consider excluding one when constructing linear regression models.
+
+The selected horizons and price normalization are
+implementation choices made for consistency across assets.
+
 
