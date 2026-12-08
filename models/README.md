@@ -2,6 +2,12 @@
 
 **The pooled model with ticker identity and ticker-specific features had the lowest log-volatility RMSE at all three horizons.** It also improved on the previous implementation on the same validation rows. These are **March–June 2021 walk-forward validation results**. July is reserved for the final test and is not read by the experiment.
 
+## §5.1 Historical-volatility baseline
+
+From the repository root, run `python models/train_historical_baseline.py` with NumPy, pandas, and PyArrow installed. The script uses historical realized volatility from `features/price_volatility/l2.parquet` to forecast the next window at the same horizon. It scores `log(historical RV + 1e-8)` against `targets/forward_log_l2.parquet`, using the same March–June validation rows as the XGBoost comparison. Calendar data is used for the time-of-day reports.
+
+The [standalone results](results/historical_baseline/) include `summary.csv`, `fold_asset_scores.csv`, `coverage.csv`, and `slices.csv` with the same columns as the corresponding XGBoost reports. Running the baseline requires no model fitting.
+
 ## Results
 
 RMSE is in log-volatility units (lower is better). Each asset-minute gets one vote. The last column is the audited model's reduction in **squared error** versus forecasting the preceding window's realized volatility, not a percentage change in volatility.
@@ -40,12 +46,12 @@ models/.venv/bin/python models/train_xgboost.py
 models/.venv/bin/python -m unittest discover -s models -v
 ```
 
-The CPU run takes about a minute and used about 1.3 GiB peak memory on the audit machine. It replaces the five CSV reports in `models/results/`; it does not write to the input folders or save trained boosters. The tests exercise forecast timing, threshold fitting, sparse/constant features, paired scoring, raw-price window calculations, and reconciliation of the published reports. A perturbation test changes held-out labels and a later observation and checks that earlier forecasts and round selections do not change.
+The CPU run takes about a minute and used about 1.3 GiB peak memory on the audit machine. It writes the five XGBoost CSV reports to `models/results/xgboost/`. The tests exercise forecast timing, threshold fitting, sparse/constant features, paired scoring, raw-price window calculations, and reconciliation of the published reports. A perturbation test changes held-out labels and a later observation and checks that earlier forecasts and round selections do not change.
 
 ### Training and validation
 
 1. **Inputs and target.** Read only January–June rows from `targets/forward_log_l2.parquet` and `features/`. Predict `log(forward RV + 1e-8)` separately at each horizon. Predictors include past trade returns, realized volatility, rolling range, volume, tick count, quote measures, peer returns and volatility, and calendar effects. Match ticker and timestamp keys before flattening panels. Missing optional predictors stay missing; XGBoost learns how to route them.
-2. **Outer folds.** Train on January–February, validate on March; expand the training set one month at a time through June validation. A training timestamp **plus H minutes** must be strictly earlier than the held-out period. Require a finite target and matching historical RV, plus prior ticker training history for validation. Increasingly illiquid observations are excluded at longer horizons; see [coverage](results/coverage.csv).
+2. **Outer folds.** Train on January–February and validate on March, then expand the training set one month at a time through June validation. A training timestamp **plus H minutes** must be strictly earlier than the held-out period. Require a finite target and matching historical RV, plus prior ticker training history for validation. Increasingly illiquid observations are excluded at longer horizons. See [coverage](results/xgboost/coverage.csv).
 3. **Inner selection.** Within each outer training fold, hold out its last five trading sessions with the same horizon gap. Select 40, 80, or 160 boosting rounds by inner mean squared log error, preferring the shorter budget on ties. Refit on the full outer training fold. For an inner fit with fewer than 100 training or 20 validation rows, use the fixed 40-round budget (9 per-asset fits here). All variants use XGBoost squared-error regression, depth 4, learning rate 0.08, CPU histogram splits, 64 bins, 4 threads, and seed 42.
 4. **Fold-local transformations.** Held-out time-of-day volume uses the training mean and sample deviation for that ticker and minute, with at least 10 observed days and a nonzero deviation. The ticker-aware pipeline also adds a categorical ticker and training-only z-scores for historical RV, range, volume, ticks, and spread. Undefined scales stay missing. Profiles and normalizations are fitted again for each inner and outer split. The no-quote comparison removes the quote columns **and** the spread z-score.
 
@@ -53,11 +59,11 @@ The CPU run takes about a minute and used about 1.3 GiB peak memory on the audit
 
 | File | What to read it for |
 | --- | --- |
-| [`results/summary.csv`](results/summary.csv) | Horizon-level paired comparison of historical, separate, pooled, ticker-aware, and ticker-aware without quotes. |
-| [`results/fold_asset_scores.csv`](results/fold_asset_scores.csv) | Scores, sample counts, and error sums by month, horizon, ticker, and model. |
-| [`results/coverage.csv`](results/coverage.csv) | Training rows, observable targets, targets with a baseline, and rows actually scored. |
-| [`results/slices.csv`](results/slices.csv) | First hour, middle of day, last hour; separately, low/middle/high market volatility. Regimes use the previous completed minute's equal-weight mean historical RV of available assets. Cutoffs are training-minute terciles; an unavailable market measure is reported as `unknown`. |
-| [`results/rounds.csv`](results/rounds.csv) | Inner sample sizes and selected boosting budget for every refit. |
+| [`results/xgboost/summary.csv`](results/xgboost/summary.csv) | Horizon-level paired comparison of historical, separate, pooled, ticker-aware, and ticker-aware without quotes. |
+| [`results/xgboost/fold_asset_scores.csv`](results/xgboost/fold_asset_scores.csv) | Scores, sample counts, and error sums by month, horizon, ticker, and model. |
+| [`results/xgboost/coverage.csv`](results/xgboost/coverage.csv) | Training rows, observable targets, targets with a baseline, and rows actually scored. |
+| [`results/xgboost/slices.csv`](results/xgboost/slices.csv) | First, middle, and last parts of the trading session, plus low, middle, and high market volatility. Regimes use the previous completed minute's equal-weight mean historical RV of available assets. Cutoffs are training-minute terciles. An unavailable market measure is reported as `unknown`. |
+| [`results/xgboost/rounds.csv`](results/xgboost/rounds.csv) | Inner sample sizes and selected boosting budget for every refit. |
 
 [Scoring code](scoring.py) computes MAE (mean absolute log error), RMSE (root mean squared log error), and relative R² (`1 − model SSE / historical SSE`). `r2_positive_past` recomputes that ratio after removing zero historical RV. **Spearman** is the correlation of forecast and observed ranks on the rows being reported; constant ranks are undefined. Aggregate scores are computed on pooled predictions, **not** by averaging fold RMSEs or correlations.
 

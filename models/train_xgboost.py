@@ -1,16 +1,14 @@
 """Development-only XGBoost comparison for §5.3 of intraday_project.pdf."""
-from pathlib import Path
-
 import numpy as np
 import pandas as pd
 import xgboost as xgb
 
-from scoring import EPS, score
+from scoring import score
+from validation import (END, HORIZONS, ROOT, VALIDATION_MONTHS, aligned_values,
+                        evaluation_bands, historical_forecast, paired_cohort,
+                        read_dev, split, target_panel)
 
-ROOT = Path(__file__).resolve().parents[1]
-OUT = ROOT / 'models/results'
-HORIZONS = (5, 15, 30)
-END = pd.Timestamp('2021-07-01')
+OUT = ROOT / 'models/results/xgboost'
 ROUNDS = (40, 80, 160)
 THREADS = 4
 FAMILIES = {
@@ -24,31 +22,17 @@ QUOTES = list(FAMILIES['quote_liquidity'])
 NORMALIZE = ['l2', 'rolling_range', 'volume', 'num_ticks', 'relative_spread']
 
 
-def read_dev(path):
-    return pd.read_parquet(ROOT / path, filters=[('time', '>=', pd.Timestamp('2021-01-01')),
-                                                 ('time', '<', END)])
-
-
 def completed_peers(wide):
     # First trades of different assets in the same minute need not arrive in order.
     return wide.groupby(wide.index.normalize()).shift(1)
 
 
 def load_panel(h):
-    target = read_dev('targets/forward_log_l2.parquet')[h]
-    if not (target.index.is_unique and target.index.is_monotonic_increasing
-            and target.columns.is_unique and target.index.max() < END):
-        raise ValueError('Invalid development target grid')
-    index = pd.MultiIndex.from_product([target.index, target.columns], names=['time', 'asset'])
-    panel = pd.DataFrame({'y': target.to_numpy().ravel()}, index=index)
+    target, panel = target_panel(h)
 
     def add(name, wide):
-        if (not wide.index.equals(target.index) or not wide.columns.is_unique
-                or set(wide.columns) != set(target.columns)):
-            raise ValueError(f'{name}: timestamps or ticker keys do not match target')
         # Preserve the historical baseline at source precision, even near zero.
-        panel[name] = wide.reindex(columns=target.columns).to_numpy(
-            dtype='float64' if name == 'l2' else 'float32').ravel()
+        panel[name] = aligned_values(target, wide, name, 'float64' if name == 'l2' else 'float32')
 
     for group, names in FAMILIES.items():
         for name in names:
@@ -69,13 +53,6 @@ def load_panel(h):
     return panel.replace([np.inf, -np.inf], np.nan)
 
 
-def split(panel: pd.DataFrame, start: pd.Timestamp, end: pd.Timestamp, h: int):
-    time = pd.DatetimeIndex(panel.index.get_level_values('time'))
-    train = panel.loc[time + pd.Timedelta(minutes=h) < start, :]
-    valid = panel.loc[(time >= start) & (time < end), :]
-    return train, valid
-
-
 def prepare(train: pd.DataFrame, valid: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Build a fold's training-only volume profile and a comparable validation cohort."""
     keys = ['asset', 'minutes_since_open']
@@ -83,21 +60,11 @@ def prepare(train: pd.DataFrame, valid: pd.DataFrame) -> tuple[pd.DataFrame, pd.
     scale = profile['std'].where((profile['count'] >= 10) & (profile['std'] > 0))
 
     # Training already has past-days-only z-scores. Freeze the reference for held-out rows.
-    tr = train.dropna(subset=['y', 'l2'])
-    va = valid.dropna(subset=['y', 'l2'])
-    lookup = pd.MultiIndex.from_arrays([va.index.get_level_values('asset'),
-                                        va['minutes_since_open']], names=keys)
-    centered = va['volume'].to_numpy() - profile['mean'].reindex(lookup).to_numpy()
-    va = va.assign(standardized_volume=centered / scale.reindex(lookup).to_numpy())
-    seen = tr.index.unique('asset')
-    paired = va.loc[va.index.get_level_values('asset').isin(seen), :]
-    coverage = pd.concat({
-        'train_rows': tr.groupby(level='asset').size(),
-        'target_rows': valid['y'].groupby(level='asset').count(),
-        'with_baseline': va.groupby(level='asset').size(),
-        'scored_rows': paired.groupby(level='asset').size(),
-    }, axis=1).fillna(0).astype(int)
-    return tr, paired, coverage
+    tr, paired, coverage = paired_cohort(train, valid)
+    lookup = pd.MultiIndex.from_arrays([paired.index.get_level_values('asset'),
+                                        paired['minutes_since_open']], names=keys)
+    centered = paired['volume'].to_numpy() - profile['mean'].reindex(lookup).to_numpy()
+    return tr, paired.assign(standardized_volume=centered / scale.reindex(lookup).to_numpy()), coverage
 
 
 def normalized(train, valid):
@@ -147,7 +114,7 @@ def evaluate_fold(raw_train, raw_valid, h) -> tuple[pd.Series, pd.DataFrame, pd.
         raise ValueError('Need more than five training sessions for inner validation')
     a, b = split(raw_train, days[-5], days[-1] + pd.Timedelta(days=1), h)
     inner_train, inner_valid, _ = prepare(a, b)
-    predictions = pd.DataFrame({'historical': np.log(valid['l2'] + EPS)}, index=valid.index)
+    predictions = historical_forecast(valid)
     choices = []
 
     def fit(tr, va, it, iv, pipeline, asset):
@@ -167,22 +134,6 @@ def evaluate_fold(raw_train, raw_valid, h) -> tuple[pd.Series, pd.DataFrame, pd.
         choices, columns=['asset', 'model', 'inner_train', 'inner_validation', 'rounds'])
 
 
-def evaluation_bands(train, valid, index) -> pd.DataFrame:
-    # One value per market minute (not per eligible row); never use forward targets for regimes.
-    def market_rv(panel):
-        market = panel['l2'].groupby(level='time').mean()
-        return market.groupby(market.index.normalize()).shift(1)
-
-    lo, hi = market_rv(train).quantile([1 / 3, 2 / 3])
-    market = market_rv(valid).reindex(index.get_level_values('time')).to_numpy()
-    minute = valid.loc[index, 'minutes_since_open'].to_numpy()
-    return pd.DataFrame({
-        'session': np.select([minute < 60, minute < 330], ['first_hour', 'middle'], 'last_hour'),
-        'market_rv': np.select([np.isnan(market) | pd.isna(lo) | pd.isna(hi), market <= lo, market <= hi],
-                               ['unknown', 'low', 'middle'], 'high'),
-    }, index=index)
-
-
 def run():
     summaries, detail, coverage, tuning, slices = [], [], [], [], []
     for h in HORIZONS:
@@ -190,7 +141,7 @@ def run():
         obs: list[pd.Series] = []
         forecasts: list[pd.DataFrame] = []
         bands: list[pd.DataFrame] = []
-        for month in range(3, 7):
+        for month in VALIDATION_MONTHS:
             start = pd.Timestamp(2021, month, 1)
             train, valid = split(panel, start, start + pd.offsets.MonthBegin(), h)
             y, pred, counts, settings = evaluate_fold(train, valid, h)
@@ -209,7 +160,7 @@ def run():
             for band, group in predictions.groupby(labels[dimension]):
                 slices.append(score(targets.loc[group.index], group).reset_index().assign(
                     horizon=h, dimension=dimension, band=str(band)))
-    OUT.mkdir(exist_ok=True)
+    OUT.mkdir(parents=True, exist_ok=True)
     for name, tables, keys in [('fold_asset_scores', detail, ['month', 'horizon', 'asset', 'model']),
                                ('coverage', coverage, ['month', 'horizon', 'asset']),
                                ('rounds', tuning, ['month', 'horizon', 'asset', 'model']),
