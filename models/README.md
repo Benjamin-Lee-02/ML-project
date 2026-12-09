@@ -8,6 +8,36 @@ From the repository root, run `python models/train_historical_baseline.py` with 
 
 The [standalone results](results/historical_baseline/) include `summary.csv`, `fold_asset_scores.csv`, `coverage.csv`, and `slices.csv` with the same columns as the corresponding XGBoost reports. Running the baseline requires no model fitting.
 
+## §5.2 Ridge regression
+
+**Ridge with ticker identity and ticker-relative features had lower RMSE than the matching XGBoost pipeline at 15 and 30 minutes, and slightly higher RMSE at 5 minutes.** These are March–June 2021 walk-forward validation results on the **same 423,739 / 370,628 / 318,662 rows** as the historical baseline and XGBoost (`coverage.csv` is identical across all three). July was not read.
+
+| Minutes ahead | Historical | Ridge per asset | Ridge pooled | Ridge ticker-aware | Ridge ticker-aware, no quotes | XGBoost ticker-aware |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 5 | 0.7545 | 0.5704 | 0.5775 | **0.5693** | 0.5725 | 0.5666 |
+| 15 | 0.3404 | 0.2825 | 0.2908 | **0.2793** | 0.2862 | 0.2802 |
+| 30 | 0.2904 | 0.2435 | 0.2448 | **0.2349** | 0.2407 | 0.2417 |
+
+RMSE in log-volatility units; lower is better. Metric definitions are the same as for XGBoost (see below).
+
+- **Versus history:** ticker-aware ridge reduced squared error by **43.1%, 32.7% and 34.6%** at 5, 15 and 30 minutes (28.1%, 32.1%, 34.6% after removing zero historical forecasts). Spearman rank correlation was 0.773 / 0.870 / 0.894.
+- **Versus XGBoost:** by month, ridge had lower total squared error in **4 of 4** months at 30 minutes, 2 of 4 at 15 minutes and 0 of 4 at 5 minutes. Ridge also had lower QLIKE at 5 and 30 minutes (0.437 vs 0.534; 0.129 vs 0.134). The linear model benefits from logged inputs and from absolute returns; the tree model uses raw levels and a fixed, small tuning grid. This is a comparison of the two pipelines as built, not of the model classes in general.
+- **Pooling:** a plain pooled ridge was worse than separate per-asset fits at every horizon. Adding ticker intercepts and ticker z-scores made the pooled model best. For a linear model, one shared intercept and slope set cannot absorb assets' different volatility levels.
+- **Quotes:** removing spread, spread change and bid/ask volume imbalance raised ticker-aware ridge RMSE by **0.6%, 2.5% and 2.5%**.
+- **Where it was harder:** at 5 minutes RMSE was 0.443 in the first hour and 0.696 in the last. At 30 minutes the squared-error reduction versus history was **52.0% in high market volatility** and 22.7% in low volatility. These are descriptive, not significance tests.
+- **What drives it:** in the pooled 30-minute model, the largest standardized coefficients are log historical RV, log tick count, minutes since open, and log spread ([`coefficients.csv`](results/ridge/coefficients.csv)).
+
+### How ridge is fitted
+
+Run `python models/train_ridge.py` from the repository root (about 50 s and 1.8 GiB peak on an 8 GB Mac). It needs only NumPy, pandas and PyArrow, not XGBoost. Tests: `python -m unittest discover -s models -p 'test_train_ridge.py' -v`.
+
+1. **Same inputs, folds and cohort as XGBoost.** Same feature files, horizon-matched windows, completed-minute peer features, frozen time-of-day volume profile, H-minute embargo, outer months and inner split (last five training sessions).
+2. **Fixed row-wise transforms** (fit nothing, so cannot leak): `log(x + 1e-8)` for historical RV at all three windows, rolling range, spread and peer RV; `log1p` for volume and ticks; signed **and** absolute values of own and peer returns, spread change and volume imbalance; a zero-history flag; two time-of-day harmonics, minutes since open, a first-15-minutes flag, and weekday dummies.
+3. **Fold-local preprocessing** (training rows only, refit for every inner and outer split): clip each column at its training 0.1% and 99.9% quantiles, impute training medians plus a missing-value flag, and standardize. The ticker-aware pipelines add ticker intercepts and per-ticker z-scores of log RV, range, volume, ticks and spread. The no-quote pipeline drops all quote columns **and** the spread z-score.
+4. **Penalty.** Closed-form ridge on standardized features with an unpenalized intercept, minimizing `mean((y − Xb)²) + α‖b‖²`. α is chosen from `10^-8 … 10^2` by inner validation MSE, taking the **largest** α within 0.1% of the best, then refit on the full outer fold. Pooled fits chose α between 1e-5 and 1e-2: with 10⁵–10⁶ rows and about 60 columns, the curve is flat there and ridge is close to OLS. Per-asset fits ranged up to 100. Inner folds with fewer than 100 training or 20 validation rows use α = 1e-3 (none of the pooled fits). Every choice is in [`alphas.csv`](results/ridge/alphas.csv).
+
+Reports in [`results/ridge/`](results/ridge/): `summary.csv`, `fold_asset_scores.csv`, `coverage.csv`, and `slices.csv` have the same columns as the XGBoost reports. `alphas.csv` replaces `rounds.csv`, and `coefficients.csv` lists every refit's standardized coefficients and intercept. The tests check the closed form against least squares, that preprocessing uses training rows only, that changing held-out labels or later observations leaves earlier forecasts and α choices unchanged, and that the reports reconcile and use the same cohort as the baseline and XGBoost.
+
 ## Results
 
 RMSE is in log-volatility units (lower is better). Each asset-minute gets one vote. The last column is the audited model's reduction in **squared error** versus forecasting the preceding window's realized volatility, not a percentage change in volatility.
